@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <title>3D レスキュー・タイクーン - 10種の形状進化</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000; font-family: sans-serif; }
+        canvas { display: block; }
+        #ui-layer { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; z-index: 100; }
+        #fuse-menu { 
+            position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); 
+            background: rgba(10, 15, 40, 0.98); border: 2px solid #00f0ff; border-radius: 15px; 
+            padding: 20px; width: 360px; color: white; display: none; pointer-events: auto;
+        }
+        #game-msg { position: absolute; top: 15%; left: 50%; transform: translateX(-50%); color: #fff; background: rgba(0,0,0,0.8); padding: 10px 30px; border-radius: 30px; display: none; border: 1px solid #0f0; font-weight: bold; z-index: 200; }
+        #timer-display { position: absolute; top: 20px; right: 30px; color: #0ff; font-size: 50px; font-weight: 900; display: none; }
+    </style>
+</head>
+<body>
+
+<div id="ui-layer">
+    <div class="p-6 text-white flex justify-between items-start w-full">
+        <div>
+            <div class="text-4xl font-black text-green-400 italic">💰 $<span id="money">0</span></div>
+            <div class="text-[10px] text-gray-300 font-bold mt-2 bg-black/50 p-2 rounded border border-gray-700">
+                拠点: <span id="slots">0</span>/10 | マシン内: <span id="f-count">0</span>/4
+            </div>
+        </div>
+        <button onclick="resetGame()" class="bg-red-900/40 hover:bg-red-600 text-[10px] p-2 rounded pointer-events-auto border border-red-500 transition">リセット</button>
+    </div>
+    
+    <div id="timer-display">30</div>
+    <div id="game-msg"></div>
+
+    <div id="fuse-menu">
+        <h2 class="text-xl font-black text-cyan-400 mb-2 text-center">究極合成マシン</h2>
+        <p class="text-[9px] text-gray-400 mb-3 text-center">形状ボーナスが適用されています</p>
+        <div class="bg-black/70 p-4 mb-4 rounded border border-gray-700 shadow-inner text-xs space-y-1">
+            <div class="flex justify-between"><span>神 (GOD):</span> <span id="p-god" class="font-bold text-white">0%</span></div>
+            <div class="flex justify-between"><span>激レア:</span> <span id="p-rare" class="font-bold text-yellow-400">0%</span></div>
+            <div class="flex justify-between"><span>通常:</span> <span id="p-norm" class="font-bold text-purple-400">0%</span></div>
+            <div class="flex justify-between text-gray-500"><span>ゴミ:</span> <span id="p-junk">100%</span></div>
+        </div>
+        <button onclick="returnChar()" class="w-full bg-gray-800 hover:bg-gray-700 p-2 rounded mb-2 text-xs font-bold pointer-events-auto transition">1体取り出す</button>
+        <button onclick="startFuseProcess()" id="fuse-btn" class="w-full bg-cyan-700 hover:bg-cyan-500 p-3 rounded font-black pointer-events-auto shadow-lg transition opacity-50">合成開始 ($1000)</button>
+    </div>
+</div>
+
+<script>
+    let scene, camera, renderer, player, wave;
+    let money = 2000, baseCount = 0, cameraAngleX = 0, cameraAngleY = 0.6;
+    let pyVel = 0, isJumping = false, menuOpen = false;
+    let fuseStock = [], isFusing = false, fuseReady = false, fuseTime = 0;
+    let waveType = { speed: 45, color: 0x0055ff, size: 500 };
+    const npcs = [], pads = [], safeAreas = [], keys = {};
+
+    // 形状リストとそれぞれの特性
+    const SHAPE_TYPES = {
+        'box': { name: '立方体', mult: 1.0, godB: 1.0, rareB: 1.0 },
+        'sphere': { name: '球体', mult: 1.3, godB: 1.0, rareB: 1.15 },
+        'torus': { name: 'ドーナツ', mult: 2.0, godB: 1.3, rareB: 1.0 },
+        'cone': { name: '円錐', mult: 1.5, godB: 1.1, rareB: 1.1 },
+        'cylinder': { name: '円柱', mult: 1.2, godB: 1.0, rareB: 1.05 },
+        'capsule': { name: 'カプセル', mult: 1.8, godB: 1.15, rareB: 1.1 },
+        'knot': { name: '結び目', mult: 3.5, godB: 1.6, rareB: 1.3 },
+        'octa': { name: '八面体', mult: 2.2, godB: 1.25, rareB: 1.4 },
+        'tetra': { name: '四面体', mult: 1.1, godB: 1.4, rareB: 0.8 },
+        'icosa': { name: '二十面体', mult: 2.8, godB: 1.5, rareB: 1.5 }
+    };
+
+    function saveGame() {
+        const baseData = npcs.filter(n => n.userData.status === "placed").map(n => ({
+            value: n.userData.value, col: n.userData.col, geoType: n.userData.geoType
+        }));
+        localStorage.setItem('RescueTycoonSave_V10', JSON.stringify({ money, baseData, fuseStock }));
+    }
+
+    function loadGame() {
+        const saved = localStorage.getItem('RescueTycoonSave_V10');
+        if (saved) {
+            const data = JSON.parse(saved);
+            money = data.money; fuseStock = data.fuseStock || [];
+            if (data.baseData) data.baseData.forEach(d => {
+                const n = spawnNPC(1350, { val: d.value, col: d.col, geoType: d.geoType });
+                placeAtBase(n, true);
+            });
+        }
+    }
+
+    function resetGame() { if(confirm("リセットしますか？")) { localStorage.removeItem('RescueTycoonSave_V10'); location.reload(); } }
+
+    function init() {
+        scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x050a15);
+        camera = new THREE.PerspectiveCamera(75, window.innerWidth/window.innerHeight, 0.1, 50000);
+        renderer = new THREE.WebGLRenderer({ antialias: false });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        document.body.appendChild(renderer.domElement);
+        scene.add(new THREE.AmbientLight(0xffffff, 1.3));
+
+        const ground = new THREE.Mesh(new THREE.PlaneGeometry(12000, 45000), new THREE.MeshBasicMaterial({color: 0x112211}));
+        ground.rotation.x = -Math.PI/2; ground.position.z = -10000; scene.add(ground);
+
+        const baseSafe = new THREE.Mesh(new THREE.PlaneGeometry(6000, 1500), new THREE.MeshBasicMaterial({color: 0x000000}));
+        baseSafe.rotation.x = -Math.PI/2; baseSafe.position.set(0, 5, 1250); scene.add(baseSafe);
+
+        const barrier = new THREE.Mesh(new THREE.PlaneGeometry(6000, 80), new THREE.MeshBasicMaterial({color: 0xffffff}));
+        barrier.rotation.x = -Math.PI/2; barrier.position.set(0, 8, 500); scene.add(barrier);
+
+        const safePositions = [-3500, -8000, -12500, -16000, -19000];
+        safePositions.forEach(z => {
+            const sz = new THREE.Mesh(new THREE.BoxGeometry(950, 10, 950), new THREE.MeshBasicMaterial({color: 0xffff00}));
+            sz.position.set((Math.random()-0.5)*3500, 5, z);
+            scene.add(sz); safeAreas.push(sz);
+        });
+
+        const wall = new THREE.Mesh(new THREE.BoxGeometry(8000, 2000, 300), new THREE.MeshBasicMaterial({color: 0x050505}));
+        wall.position.set(0, 1000, -20500); scene.add(wall);
+        
+        // 最奥の伝説
+        spawnNPC(-20150, { val: 5000000, col: 0xff00ff, geoType: 'knot' }).position.x = -1600;
+        spawnNPC(-20150, { val: 12000000, col: 0xeeeeee, geoType: 'icosa' }).position.x = 0;
+        spawnNPC(-20150, { val: 40000000, col: 0x000000, geoType: 'octa' }).position.x = 1600;
+
+        const machine = new THREE.Mesh(new THREE.BoxGeometry(220, 220, 220), new THREE.MeshBasicMaterial({color: 0x0000ff}));
+        machine.position.set(-900, 110, 1000); scene.add(machine);
+
+        player = new THREE.Mesh(new THREE.BoxGeometry(30, 45, 30), new THREE.MeshBasicMaterial({color: 0xff3333}));
+        player.position.set(0, 22.5, 1100); scene.add(player);
+
+        wave = new THREE.Mesh(new THREE.BoxGeometry(10000, 2500, 800), new THREE.MeshBasicMaterial({color: 0x0066ff, transparent: true, opacity: 0.7}));
+        scene.add(wave); wave.position.z = -25000;
+
+        for(let i=0; i<90; i++) spawnNPC(-1200 - Math.random()*18500);
+        
+        loadGame(); updateUI();
+        window.addEventListener('keydown', e => keys[e.code] = true);
+        window.addEventListener('keyup', e => keys[e.code] = false);
+        animate();
+    }
+
+    function getGeometry(type) {
+        switch(type) {
+            case 'box': return new THREE.BoxGeometry(35, 35, 35);
+            case 'sphere': return new THREE.SphereGeometry(25);
+            case 'torus': return new THREE.TorusGeometry(20, 8);
+            case 'cone': return new THREE.ConeGeometry(25, 50);
+            case 'cylinder': return new THREE.CylinderGeometry(20, 20, 50);
+            case 'capsule': return new THREE.SphereGeometry(25); // 代用
+            case 'knot': return new THREE.TorusKnotGeometry(18, 6);
+            case 'octa': return new THREE.OctahedronGeometry(28);
+            case 'tetra': return new THREE.TetrahedronGeometry(28);
+            case 'icosa': return new THREE.IcosahedronGeometry(28);
+            default: return new THREE.BoxGeometry(30, 30, 30);
+        }
+    }
+
+    function spawnNPC(z, data = null) {
+        let val, col, type;
+        const types = Object.keys(SHAPE_TYPES);
+        if (!data) {
+            type = types[Math.floor(Math.random() * types.length)];
+            if (z < -15000) { val = 200000; col = 0xff0000; }
+            else if (z < -8000) { val = 50000; col = 0xffaa00; }
+            else { val = 10000; col = 0x00ff00; }
+        } else {
+            val = data.val; col = data.col; type = data.geoType;
+        }
+
+        const n = new THREE.Mesh(getGeometry(type), new THREE.MeshBasicMaterial({ color: col }));
+        n.position.set((Math.random()-0.5)*5500, 45, z);
+        n.userData = { value: val, status: "idle", col: col, geoType: type };
+        scene.add(n); npcs.push(n);
+        return n;
+    }
+
+    function calculateProbs() {
+        if (fuseStock.length === 0) return { god: 0, rare: 0, norm: 0, junk: 100 };
+        const totalVal = fuseStock.reduce((sum, item) => sum + item.value, 0);
+        let godB = 1.0, rareB = 1.0;
+        fuseStock.forEach(i => {
+            godB *= SHAPE_TYPES[i.geoType].godB;
+            rareB *= SHAPE_TYPES[i.geoType].rareB;
+        });
+
+        let god = Math.min(70, (totalVal / 8000000) * 100 * godB); 
+        let rare = Math.min(90, (totalVal / 1500000) * 100 * rareB);
+        let norm = Math.min(100, (totalVal / 200000) * 100);
+        
+        rare = Math.max(0, rare - god);
+        norm = Math.max(0, norm - (god + rare));
+        let junk = Math.max(0, 100 - (god + rare + norm));
+        return { god: god.toFixed(1), rare: rare.toFixed(1), norm: norm.toFixed(1), junk: junk.toFixed(1) };
+    }
+
+    function updateUI() {
+        document.getElementById('money').innerText = Math.floor(money).toLocaleString();
+        document.getElementById('slots').innerText = baseCount;
+        document.getElementById('f-count').innerText = fuseStock.length;
+        const p = calculateProbs();
+        document.getElementById('p-god').innerText = p.god + "%";
+        document.getElementById('p-rare').innerText = p.rare + "%";
+        document.getElementById('p-norm').innerText = p.norm + "%";
+        document.getElementById('p-junk').innerText = p.junk + "%";
+        document.getElementById('fuse-btn').style.opacity = (fuseStock.length === 4 && money >= 1000) ? "1" : "0.5";
+    }
+
+    function placeAtBase(npc, isLoad = false) {
+        if (baseCount < 10) {
+            const multiplier = SHAPE_TYPES[npc.userData.geoType].mult;
+            npc.position.set(-800 + (baseCount*165), 50, 1350);
+            npc.userData.status = "placed";
+            const p = new THREE.Mesh(new THREE.BoxGeometry(140, 5, 80), new THREE.MeshBasicMaterial({ color: 0x00ff00, transparent: true, opacity: 0.3 }));
+            p.position.set(npc.position.x, 8, npc.position.z + 100);
+            p.userData = { bank: 0, income: (npc.userData.value / 15) * multiplier };
+            scene.add(p); pads.push(p);
+            setInterval(() => { if(p.parent) p.userData.bank += p.userData.income; }, 3000);
+            baseCount++; if(!isLoad) { updateUI(); saveGame(); }
+        }
+    }
+
+    let carryTarget = null;
+
+    function animate() {
+        requestAnimationFrame(animate);
+        if (keys['ArrowLeft']) cameraAngleX += 0.04;
+        if (keys['ArrowRight']) cameraAngleX -= 0.04;
+        if (keys['ArrowUp']) cameraAngleY = Math.min(cameraAngleY + 1.4, 1.4);
+        if (keys['ArrowDown']) cameraAngleY = Math.max(cameraAngleY - 0.04, 0.1);
+
+        if (!menuOpen) {
+            const spd = 45;
+            if (keys['KeyW']) { player.position.x -= Math.sin(cameraAngleX)*spd; player.position.z -= Math.cos(cameraAngleX)*spd; }
+            if (keys['KeyS']) { player.position.x += Math.sin(cameraAngleX)*spd; player.position.z += Math.cos(cameraAngleX)*spd; }
+            if (keys['KeyA']) { player.position.x -= Math.cos(cameraAngleX)*spd; player.position.z += Math.sin(cameraAngleX)*spd; }
+            if (keys['KeyD']) { player.position.x += Math.cos(cameraAngleX)*spd; player.position.z -= Math.sin(cameraAngleX)*spd; }
+            if (keys['Space'] && !isJumping) { pyVel = 14; isJumping = true; }
+            if (isJumping) { player.position.y += pyVel; pyVel -= 0.8; if(player.position.y <= 22.5) { player.position.y = 22.5; isJumping = false; } }
+        }
+
+        camera.position.set(player.position.x + Math.sin(cameraAngleX)*950, player.position.y + 850*cameraAngleY, player.position.z + Math.cos(cameraAngleX)*950);
+        camera.lookAt(player.position);
+
+        wave.position.z += waveType.speed;
+        if (wave.position.z > 500) {
+            wave.position.z = -25000;
+            const r = Math.random();
+            if (r < 0.3) waveType = { speed: 160, color: 0xff0000, size: 400 };
+            else if (r < 0.6) waveType = { speed: 55, color: 0xaa00ff, size: 2000 };
+            else waveType = { speed: 80, color: 0x0055ff, size: 700 };
+            wave.material.color.setHex(waveType.color);
+        }
+
+        let safe = (player.position.z > 500);
+        safeAreas.forEach(sz => { if (player.position.distanceTo(sz.position) < 480) safe = true; });
+
+        if (!safe && Math.abs(player.position.z - wave.position.z) < (waveType.size/2 + 100)) {
+            player.position.set(0, 22.5, 1100); carryTarget = null; showMsg("波に飲み込まれた！");
+        }
+
+        if (keys['KeyE']) { handleE(); keys['KeyE'] = false; saveGame(); }
+        if (carryTarget) carryTarget.position.set(player.position.x, player.position.y + 120, player.position.z);
+
+        pads.forEach(p => {
+            if (player.position.distanceTo(p.position) < 150 && p.userData.bank > 0) {
+                money += Math.floor(p.userData.bank); p.userData.bank = 0; updateUI(); saveGame();
+            }
+        });
+        renderer.render(scene, camera);
+    }
+
+    function handleE() {
+        const distM = player.position.distanceTo(new THREE.Vector3(-900, 110, 1000));
+        if (menuOpen) { menuOpen = false; document.getElementById('fuse-menu').style.display = 'none'; return; }
+        if (!carryTarget) {
+            if (distM < 300) {
+                if (fuseReady) {
+                    const p = calculateProbs();
+                    const r = Math.random() * 100;
+                    let res;
+                    const shapes = Object.keys(SHAPE_TYPES);
+                    const resType = shapes[Math.floor(Math.random()*shapes.length)];
+                    
+                    if (r < parseFloat(p.god)) res = { val: 4000000, col: 0xffffff, n: "【神】" };
+                    else if (r < parseFloat(p.god) + parseFloat(p.rare)) res = { val: 800000, col: 0xffaa00, n: "【激レア】" };
+                    else if (r < parseFloat(p.god) + parseFloat(p.rare) + parseFloat(p.norm)) res = { val: 180000, col: 0xaa00ff, n: "【通常】" };
+                    else res = { val: 3000, col: 0x555555, n: "【ゴミ】" };
+                    
+                    const n = spawnNPC(800, { val: res.val, col: res.col, geoType: resType });
+                    n.position.set(-900, 200, 800);
+                    fuseReady = false; fuseStock = []; updateUI(); showMsg("合成成功: " + res.n);
+                } else { menuOpen = true; document.getElementById('fuse-menu').style.display = 'block'; updateUI(); }
+            } else {
+                npcs.forEach(n => { if(n.position.distanceTo(player.position) < 250) {
+                    carryTarget = n; if (n.userData.status === "placed") {
+                        baseCount--; updateUI();
+                        const pi = pads.findIndex(p => p.position.x === n.position.x);
+                        if(pi !== -1) { scene.remove(pads[pi]); pads.splice(pi, 1); }
+                        n.userData.status = "idle";
+                    }
+                }});
+            }
+        } else {
+            if (player.position.z > 500 && distM > 350) { if(baseCount < 10) { placeAtBase(carryTarget); carryTarget = null; } }
+            else if (distM < 300) {
+                if (fuseStock.length < 4) {
+                    fuseStock.push({ value: carryTarget.userData.value, col: carryTarget.userData.col, geoType: carryTarget.userData.geoType });
+                    scene.remove(carryTarget); carryTarget = null; updateUI();
+                }
+            } else carryTarget = null;
+        }
+    }
+
+    function startFuseProcess() {
+        if (fuseStock.length === 4 && !isFusing && money >= 1000) {
+            money -= 1000; menuOpen = false; document.getElementById('fuse-menu').style.display = 'none';
+            isFusing = true; fuseTime = 30;
+            const tEl = document.getElementById('timer-display'); tEl.style.display = 'block';
+            updateUI();
+            const itv = setInterval(() => {
+                fuseTime--; tEl.innerText = fuseTime;
+                if (fuseTime <= 0) { clearInterval(itv); isFusing = false; fuseReady = true; tEl.style.display = 'none'; showMsg("合成完了！受け取ってください"); }
+            }, 1000);
+        }
+    }
+
+    function returnChar() {
+        if (fuseStock.length > 0) {
+            const d = fuseStock.pop();
+            spawnNPC(player.position.z - 150, { val: d.value, col: d.col, geoType: d.geoType });
+            updateUI();
+        }
+    }
+
+    function showMsg(t) { const m = document.getElementById('game-msg'); m.innerText = t; m.style.display = 'block'; setTimeout(() => m.style.display='none', 3000); }
+    window.onload = () => { setTimeout(init, 1000); };
+</script>
+</body>
+</html>
